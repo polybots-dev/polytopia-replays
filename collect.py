@@ -16,9 +16,8 @@ GAME_FIELDS = ["game_id", "url", "created_at", "mode", "map_size", "teams", "tur
                "tournament_id", "tournament", "source"]
 TOURNAMENT_FIELDS = ["tournament_id", "space", "tournament", "started_at", "ended_at", "games",
                      "links", "status"]
-KINDS = ("tournament", "tournament_match2", "tournament_challenge2", "challenge", "default_game_results")
+KINDS = ("tournament_match2", "tournament_challenge2", "challenge", "default_game_results")
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
-OLD_IN_A_ROW = 15  # listings are newest first, with a few out of place
 
 
 class Refused(Exception):
@@ -54,14 +53,19 @@ def write(path, rows, fields, order):
     tmp.replace(path)
 
 
-def missing_matches(matches, challenge_ids):
-    """What a stage page did not show us: gaps in match numbers, and games never loaded."""
-    by_bracket = {}
+def missing_matches(matches, slots):
+    """How much a tournament's match pages did not show: gaps in the match numbers, and matches
+    whose score needs more decided games than we saw. Expired lobbies are listed in a match but
+    never loaded, so an unseen lobby alone means nothing."""
+    numbers = {m["Ordinal"] for m in matches}
+    missing = max(numbers, default=0) - len(numbers)
     for m in matches:
-        by_bracket.setdefault(m["BracketId"], set()).add(m["Ordinal"])
-    gaps = sum(max(s) - len(s) for s in by_bracket.values())
-    unseen = {c for m in matches for c in m.get("Challenge2Ids") or []} - set(challenge_ids)
-    return gaps + len(unseen)
+        ids = m.get("Challenge2Ids") or []
+        unseen = sum(i not in slots for i in ids)
+        decided = sum(bool(slots[i].get("WinnerTeamId")) for i in ids if i in slots)
+        wins = sum(int(t.get("Score") or 0) for t in m.get("Teams") or [])
+        missing += min(unseen, max(0, wins - decided))
+    return missing
 
 
 class Browser:
@@ -70,14 +74,20 @@ class Browser:
 
     def __init__(self, page, delay):
         self.page, self.delay = page, delay
-        self.objects, self.searched, self.refused = {k: {} for k in KINDS}, False, None
+        self.objects, self.found, self.refused = {k: {} for k in KINDS}, {}, None
         page.route("**/*", lambda r: r.abort() if r.request.resource_type in
                    ("image", "media", "font") else r.continue_())
         page.on("response", self._keep)
 
     def _keep(self, response):
         if "/SearchAggregation/" in response.url and response.ok:
-            self.searched = True
+            try:
+                asked = json.loads(response.request.post_data)["Searches"]
+                for q, a in zip(asked, response.json()):
+                    if q["Index"] == "tournament":
+                        self.found[q["Skip"]] = (q["Take"], a["Results"])
+            except Exception:
+                pass  # tournaments() notices a missing block
         if "/arena/objects/" not in response.url:
             return
         if response.status in (401, 403, 429):
@@ -93,7 +103,7 @@ class Browser:
 
     def open(self, path):
         time.sleep(self.delay)
-        self.searched = False
+        self.found = {}
         r = self.page.goto(SITE + path, wait_until="domcontentloaded", timeout=45000)
         if r is None or r.status in (401, 403, 429):
             raise Refused(f"{r and r.status} on {path}")
@@ -110,64 +120,67 @@ class Browser:
 
     def scroll(self):
         self.page.mouse.move(700, 900)
-        self.page.mouse.wheel(0, 2500)
+        self.page.mouse.wheel(0, 1200)
         self.page.wait_for_timeout(700)
 
     def tournaments(self, space, state, since):
-        """Finished or running Polytopia tournaments of a space that started after `since`."""
+        """Polytopia tournaments of a space scheduled after `since`, from the list's own search:
+        blocks of results, newest first, that load as the list is scrolled."""
         self.open(f"/s/{space}/tournaments?filter=%7B%22state%22%3A%22{state}%22%7D")
-        found, still, loaded = {}, 0, self.objects["tournament"]
-        ids = lambda: list(dict.fromkeys(re.findall(rf"/tournaments/({UUID})", " ".join(
-            self.page.eval_on_selector_all("a[href*='/tournaments/']",
-                                           "e => e.map(x => x.getAttribute('href'))")))))
-        # The page also says "No tournaments" for a moment before its search has answered.
-        self.wait(lambda: ids() or self.searched, 20)
-        if not ids() and not self.wait(ids, 2):
-            if self.searched and "No tournaments" in self.page.inner_text("body"):
-                return {}
-            raise RuntimeError(f"{space}: the {state} tournament list did not load")
-        while still < 5:
-            before = len(found)
-            shown = ids()
-            if not self.wait(lambda: all(i in loaded for i in shown), 20):
-                raise RuntimeError(f"{space}: a tournament in the {state} list did not load")
-            for i in shown:
-                found.setdefault(i, loaded[i])
-            still = still + 1 if len(found) == before else 0
-            last = list(found.values())[-OLD_IN_A_ROW:]
-            if len(last) == OLD_IN_A_ROW and all((t["StartTime"] or "9") < since for t in last):
+        rows, skip = {}, 0
+        while True:
+            for _ in range(30):
+                if self.wait(lambda: skip in self.found, 1):
+                    break
+                self.scroll()
+            else:
+                raise RuntimeError(f"{space}: the {state} tournament list did not load")
+            take, block = self.found[skip]
+            rows.update({t["Id"]: t for t in block})
+            if len(block) < take or all((t["ScheduledStartTime"] or "9") < since for t in block):
                 break
-            self.scroll()
-        return {i: t for i, t in found.items()
-                if t["GameBrand"] == POLYTOPIA and (t["StartTime"] or "") >= since}
+            skip += take
+        return {i: t for i, t in rows.items()
+                if t["GameBrand"] == POLYTOPIA and (t["ScheduledStartTime"] or "") >= since}
 
-    def games(self, space, tournament):
-        """(played games, how many we could not see) for every stage of a tournament."""
-        brackets = tournament["Bracket2Ids"]
+    def tournament(self, key):
+        """The open tournament page's own record, which is in the page itself."""
+        data = self.page.evaluate("window.cmArenaParams.data2")
+        for x in json.loads(base64.b64decode(data + "==")):
+            if isinstance(x, dict) and x.get("Urn") == f"cm:tournament:{key}":
+                return x
+        raise RuntimeError(f"No tournament record in the page of {key}")
+
+    def games(self, space, key):
+        """(tournament, played games, how much we could not see), over all its stages."""
         slots, games = self.objects["tournament_challenge2"], self.objects["challenge"]
+        stage, t, brackets = 1, None, [None]
         matches = lambda: [m for m in self.objects["tournament_match2"].values()
                            if m["BracketId"] in brackets]
-        for stage in range(1, len(brackets) + 1):
-            self.open(f"/s/{space}/tournaments/{tournament['Id']}/matches/{stage}")
+        while stage <= len(brackets):
+            self.open(f"/s/{space}/tournaments/{key}/matches/{stage}")
+            t = self.tournament(key)
+            brackets = t["Bracket2Ids"] or []
             rows = lambda: self.page.query_selector("div[data-index]")
             gone = lambda: "stage does not exist" in self.page.inner_text("body")
             self.wait(lambda: rows() or gone(), 15)
-            if not rows():
-                if gone():
-                    break
-                continue
-            still, before = 0, -1
-            while still < 3:
-                self.wait(lambda: not missing_matches(matches(), slots), 2)
-                still = still + 1 if len(matches()) == before else 0
-                before = len(matches())
+            still, before = 0, None
+            while rows() and still < 4:
+                self.wait(lambda: not missing_matches(matches(), slots), 1)
+                now = (len(matches()), self.page.evaluate(
+                    "Math.max(...[...document.querySelectorAll('div[data-index]')]"
+                    ".map(e => +e.dataset.index))"))
+                still = still + 1 if now == before else 0
+                before = now
                 self.scroll()
-        ids = [slots[i]["ChallengeId"] for m in matches() for i in m.get("Challenge2Ids") or []
-               if i in slots and slots[i].get("ChallengeId")]
-        self.wait(lambda: all(i in games for i in ids), 5)
-        missing = (missing_matches(matches(), slots) + sum(i not in games for i in ids)
+            stage += 1
+        lobbies = [slots[i] for m in matches() for i in m.get("Challenge2Ids") or [] if i in slots]
+        ids = [x["ChallengeId"] for x in lobbies if x.get("ChallengeId")]
+        decided = [x["ChallengeId"] for x in lobbies if x.get("WinnerTeamId")]
+        self.wait(lambda: all(i in games for i in decided), 5)
+        missing = (missing_matches(matches(), slots) + sum(i not in games for i in decided)
                    + len(set(brackets) - {m["BracketId"] for m in matches()}))
-        return {i: games[i] for i in ids if i in games and games[i].get("StopTime")}, missing
+        return t, {i: games[i] for i in ids if i in games and games[i].get("StopTime")}, missing
 
     def results(self, space, challenge_id):
         """The game's result fields, or None when the page did not load them."""
@@ -194,13 +207,13 @@ def run(browser, data, spaces, since, deadline, log=print):
         for state in ("past", "ongoing"):
             todo.update(browser.tournaments(space, state, since))
         listed += len(todo)
-        new = [t for i, t in todo.items() if tournaments.get(i, {}).get("status") != "complete"]
+        new = [i for i in todo if tournaments.get(i, {}).get("status") != "complete"]
         log(f"{space}: {len(todo)} tournaments since {since}, {len(new)} to read")
-        for t in new:
+        for key in new:
             if time.time() > deadline:
                 log("Time limit reached; the next run continues from here.")
                 return added, problems
-            played, missing = browser.games(space, t)
+            t, played, missing = browser.games(space, key)
             links = 0
             for cid in played:
                 source = f"{SITE}/s/{space}/games/{cid}"

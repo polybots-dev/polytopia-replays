@@ -21,10 +21,13 @@ def test_link_id():
 
 
 def test_missing_matches():
-    m = lambda n, *games: {"BracketId": "b", "Ordinal": n, "Challenge2Ids": list(games)}
-    assert c.missing_matches([m(1), m(2, "x")], ["x"]) == 0
-    assert c.missing_matches([m(1), m(3, "x")], ["x"]) == 1   # match 2 never seen
-    assert c.missing_matches([m(1, "x", "y")], ["x"]) == 1    # second game never loaded
+    def m(n, wins, *slots):
+        return {"Ordinal": n, "Challenge2Ids": list(slots), "Teams": [{"Score": wins}, {"Score": 0}]}
+    seen = {"x": {"WinnerTeamId": "a"}}
+    assert c.missing_matches([m(1, 1), m(2, 1, "x")], seen) == 0    # match 1 is a walkover
+    assert c.missing_matches([m(1, 1), m(3, 1, "x")], seen) == 1    # match 2 never seen
+    assert c.missing_matches([m(1, 2, "x", "y")], seen) == 1        # a decided game not loaded
+    assert c.missing_matches([m(1, 1, "old", "x")], seen) == 0      # an expired lobby
 
 
 class FakeSite:
@@ -33,13 +36,12 @@ class FakeSite:
         self.missing, self.link, self.opened = missing, link, []
 
     def tournaments(self, space, state, since):
-        return {} if state == "ongoing" else {"t1": {
-            "Id": "t1", "Name": " Cup ", "State": 7, "StartTime": "2026-11-01T15:00:06.5",
-            "EndTime": "2026-11-01T15:57:05.8"}}
+        return {} if state == "ongoing" else {"t1": {}}
 
-    def games(self, space, t):
-        self.opened.append(t["Id"])
-        return {"g1": {}}, self.missing
+    def games(self, space, key):
+        self.opened.append(key)
+        return {"Id": key, "Name": " Cup ", "State": 7, "StartTime": "2026-11-01T15:00:06.5",
+                "EndTime": "2026-11-01T15:57:05.8"}, {"g1": {}}, self.missing
 
     def results(self, space, cid):
         self.opened.append(cid)
