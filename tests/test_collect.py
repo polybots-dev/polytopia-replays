@@ -39,7 +39,7 @@ class FakeSite:
     """Two tournaments: one finished long ago, one missing a match."""
     def __init__(self, missing=0, link=f"https://share.polytopia.io/g/{GAME}"):
         self.missing, self.link, self.opened = missing, link, []
-        self.profiles, self.users = {}, {"x"}
+        self.profiles, self.users, self.turns = {}, {"x"}, "15"
 
     def tournaments(self, space, state, since):
         return {} if state == "ongoing" else {"t1": {}}
@@ -58,7 +58,7 @@ class FakeSite:
     def results(self, cid):
         self.opened.append(cid)
         return {"ReplayLink": self.link, "GameMode": "Might", "MapSize": "11",
-                "NumberOfTeams": "2", "CurrentTurnNumber": "15"}, self.users, f"{c.SITE}/s/S/games/{cid}"
+                "NumberOfTeams": "2", "CurrentTurnNumber": self.turns}, self.users, f"{c.SITE}/s/S/games/{cid}"
 
 
 NO_GAMES = ["Top player 3: no games loaded", "Top player 8: no games loaded"]
@@ -89,8 +89,13 @@ def test_partial_tournament_is_read_again(tmp_path):
     assert c.read(tmp_path / "tournaments.csv", "tournament_id")["t1"]["status"] == "complete"
 
 
-def test_game_without_link_is_not_listed(tmp_path):
-    assert go(FakeSite(link=""), tmp_path) == (0, NO_GAMES)
+def test_game_without_link_is_not_listed_or_opened_again(tmp_path):
+    old = {**G1, "StopTime": "2026-11-01T15:27:06"}
+    site = FakeSite(link="")
+    site.profiles = {"u1": {G1["Id"]: old}, "u2": {G1["Id"]: old}}
+    assert go(site, tmp_path) == (0, [])
+    assert go(site, tmp_path) == (0, [])
+    assert site.opened == [G1["Id"], "t1"]
     assert c.read(tmp_path / "games.csv", "game_id") == {}
 
 
@@ -145,3 +150,35 @@ def test_a_full_profile_of_unknown_games_is_reported(tmp_path):
     new = {str(n).rjust(36, "0"): {**G1, "Id": str(n).rjust(36, "0")} for n in range(25)}
     site.profiles["u2"] = new
     assert "may have played more" in go(site, tmp_path)[1][0]
+
+
+def test_a_game_of_no_turns_is_not_listed(tmp_path):
+    site = FakeSite()
+    site.turns = "0"
+    go(site, tmp_path)
+    assert c.read(tmp_path / "games.csv", "game_id") == {}
+
+
+def test_slow_pages_are_skipped_until_three_in_a_row(tmp_path):
+    class Page:
+        route = on = lambda *a: None
+        tries = 0
+
+        def goto(self, *a, **k):
+            self.tries += 1
+            raise Exception("Page.goto: Timeout 45000ms exceeded.")
+    b = c.Browser(Page(), 0)
+    assert b.results("g") is None and b.results("g") is None
+    assert b.page.tries == 4
+    with pytest.raises(c.Refused):
+        b.results("g")
+
+
+def test_a_tournament_that_does_not_open_does_not_end_the_run(tmp_path):
+    site = FakeSite()
+
+    def slow(space, key):
+        raise c.SlowPage(key)
+    site.games = slow
+    added, problems = go(site, tmp_path)
+    assert added == 0 and any("did not open" in p for p in problems)

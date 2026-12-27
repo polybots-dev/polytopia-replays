@@ -27,6 +27,10 @@ class Refused(Exception):
     pass
 
 
+class SlowPage(Exception):
+    pass
+
+
 def created_at(game_id):
     """The creation time (UTC) in a game ID: its last 8 bytes start with .NET ticks."""
     a, b = game_id.split("-")[3:]
@@ -78,6 +82,7 @@ class Browser:
     def __init__(self, page, delay):
         self.page, self.delay = page, delay
         self.objects, self.found, self.refused = {k: {} for k in KINDS}, {}, None
+        self.slow = 0  # pages in a row that did not open
         page.route("**/*", lambda r: r.abort() if r.request.resource_type in
                    ("image", "media", "font") else r.continue_())
         page.on("response", self._keep)
@@ -107,7 +112,20 @@ class Browser:
     def open(self, path):
         time.sleep(self.delay)
         self.found = {}
-        r = self.page.goto(SITE + path, wait_until="domcontentloaded", timeout=45000)
+        for attempt in (1, 2):
+            try:
+                r = self.page.goto(SITE + path, wait_until="domcontentloaded", timeout=45000)
+                break
+            except Exception as e:
+                if "Timeout" not in str(e) and "net::" not in str(e):
+                    raise
+                time.sleep(10 * self.delay)
+        else:
+            self.slow += 1
+            if self.slow == 3:
+                raise Refused("three pages in a row did not open")
+            raise SlowPage(path)
+        self.slow = 0
         if r is None or r.status in (401, 403, 429):
             raise Refused(f"{r and r.status} on {path}")
 
@@ -187,7 +205,10 @@ class Browser:
 
     def results(self, challenge_id):
         """(result fields, players' user IDs, the page's address), or None if it did not load."""
-        self.open(f"/games/{challenge_id}")
+        try:
+            self.open(f"/games/{challenge_id}")
+        except SlowPage:
+            return None
         loaded, players = self.objects["default_game_results"], self.objects["default_competitor"]
         if not self.wait(lambda: challenge_id in loaded, 15):
             return None
@@ -228,9 +249,17 @@ class Collection:
         self.games = read(data / "games.csv", "game_id")
         self.tournaments = read(data / "tournaments.csv", "tournament_id")
         self.known = {r["source"][-36:] for r in self.games.values()}  # Challengermode's game IDs
+        # Games with nothing to watch, such as forfeits, so that they are not opened every time.
+        self.none_file = data / "no-replay.txt"
+        self.none = set(self.none_file.read_text().split()) if self.none_file.exists() else set()
+        self.settled = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
         self.added, self.problems = 0, []
 
+    def seen(self, challenge_id):
+        return challenge_id in self.known or challenge_id in self.none
+
     def save(self):
+        self.none_file.write_text("".join(i + "\n" for i in sorted(self.none)))
         write(self.data / "games.csv", self.games, GAME_FIELDS, ("created_at", "game_id"))
         write(self.data / "tournaments.csv", self.tournaments, TOURNAMENT_FIELDS,
               ("started_at", "tournament_id"))
@@ -242,7 +271,9 @@ class Collection:
             return False
         result, users, address = read_page
         gid = link_id(result.get("ReplayLink"))
-        if not gid:
+        if not gid or result.get("CurrentTurnNumber") == "0":
+            if (challenge.get("StopTime") or "9") < self.settled:
+                self.none.add(challenge["Id"])
             return None
         space = re.search(r"/s/([^/]+)/games/", address)
         places = sorted(ranks[u] for u in users if u in ranks)
@@ -263,24 +294,25 @@ class Collection:
 
 def top_players(browser, c, ranks, deadline, log):
     oldest = (datetime.now(timezone.utc) - timedelta(days=KEPT_DAYS)).strftime("%Y-%m-%d")
-    before, start, unread = set(c.known), c.added, 0
-    no_replay = set()
+    before, start, unread = c.known | c.none, c.added, 0
+    opened = set()
     for user, place in sorted(ranks.items(), key=lambda x: x[1]):
         if time.time() > deadline:
             log("Time limit reached; the next run continues from here.")
             break
-        games = browser.recent_games(user)
+        try:
+            games = browser.recent_games(user)
+        except SlowPage:
+            games = {}
         if not games:
             c.problems.append(f"Top player {place}: no games loaded")
         if before and len(games) >= PROFILE_GAMES and not before & set(games):
             c.problems.append(f"Top player {place}: may have played more games than the profile shows")
         for i, g in games.items():
-            if i in c.known or i in no_replay or (g["StartTime"] or "") < oldest:
+            if c.seen(i) or i in opened or (g["StartTime"] or "") < oldest:
                 continue
-            got = c.add(browser, g, ranks)
-            unread += got is False
-            if got is None:
-                no_replay.add(i)
+            opened.add(i)
+            unread += c.add(browser, g, ranks) is False
         c.save()
         if place % 10 == 0:
             log(f"Top {place} players read, {c.added - start} new games")
@@ -290,7 +322,6 @@ def top_players(browser, c, ranks, deadline, log):
 
 def run(browser, data, spaces, since, deadline, log=print):
     c = Collection(data)
-    settled = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
     ranks = browser.ranking()
     top_players(browser, c, ranks, deadline, log)
     # Also read the spaces where the top players have been playing.
@@ -300,7 +331,10 @@ def run(browser, data, spaces, since, deadline, log=print):
     for space in spaces:
         todo = {}
         for state in ("past", "ongoing"):
-            todo.update(browser.tournaments(space, state, since))
+            try:
+                todo.update(browser.tournaments(space, state, since))
+            except SlowPage:
+                c.problems.append(f"{space}: the {state} tournament list did not open")
         listed += len(todo)
         new = [i for i in todo if c.tournaments.get(i, {}).get("status") != "complete"]
         log(f"{space}: {len(todo)} tournaments since {since}, {len(new)} to read")
@@ -308,13 +342,17 @@ def run(browser, data, spaces, since, deadline, log=print):
             if time.time() > deadline:
                 log("Time limit reached; the next run continues from here.")
                 return c.added, c.problems
-            t, played, missing = browser.games(space, key)
+            try:
+                t, played, missing = browser.games(space, key)
+            except SlowPage:
+                c.problems.append(f"{todo[key].get('Name')}: its page did not open")
+                continue
             for i, g in played.items():
-                if i not in c.known:
+                if not c.seen(i):
                     missing += c.add(browser, g, ranks) is False
             links = sum(i in c.known for i in played)
             ended = (t.get("EndTime") or "")[:19]
-            over = t["State"] == FINISHED and ended and ended < settled
+            over = t["State"] == FINISHED and ended and ended < c.settled
             status = "partial" if missing else "complete" if over else "recent"
             if missing:
                 c.problems.append(f"{t['Name']}: {missing} matches or games not read")

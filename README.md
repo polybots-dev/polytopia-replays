@@ -11,6 +11,7 @@ tournament of the most active spaces and of any space those players have been pl
 need.
 
 - `data/games.csv`: one row per game.
+- `data/no-replay.txt`: Challengermode games without a replay, kept so they are not read again.
 - `data/tournaments.csv`: the tournaments read since November 2026, and how completely.
 
 ## Columns of `games.csv`
