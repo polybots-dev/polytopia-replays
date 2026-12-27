@@ -7,13 +7,14 @@ names or profiles are saved.
 import argparse, base64, csv, json, re, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 SITE = "https://www.challengermode.com"
 SPACES = ["PolyChampions", "TLC", "Duelists", "Polytopia", "dasapiiandragons", "RoninPolychampions"]
 POLYTOPIA = 87  # Challengermode's GameBrand
 FINISHED = 7    # tournament State
 GAME_FIELDS = ["game_id", "url", "created_at", "mode", "map_size", "teams", "turns",
-               "top_players", "best_rank", "space", "tournament_id", "tournament", "source"]
+               "top_players", "best_rank", "elo_high", "elo_low", "space", "tournament_id", "tournament", "source"]
 TOURNAMENT_FIELDS = ["tournament_id", "space", "tournament", "started_at", "ended_at", "games",
                      "links", "status"]
 KINDS = ("tournament_match2", "tournament_challenge2", "challenge", "default_game",
@@ -75,6 +76,12 @@ def missing_matches(matches, slots):
     return missing
 
 
+def rating_at(history, when):
+    """The last rating on or before `when`, from a profile's weekly history."""
+    past = [(p["X"], p["Y"]) for p in history if p["X"][:19] <= when[:19]]
+    return round(max(past)[1]) if past else None
+
+
 class Browser:
     """Keeps every object of the KINDS above by ID for the whole run: the site caches what it has
     loaded, so a later page showing the same object does not load it again."""
@@ -82,6 +89,7 @@ class Browser:
     def __init__(self, page, delay):
         self.page, self.delay = page, delay
         self.objects, self.found, self.refused = {k: {} for k in KINDS}, {}, None
+        self.elo = {}  # user ID to rating history
         self.slow = 0  # pages in a row that did not open
         page.route("**/*", lambda r: r.abort() if r.request.resource_type in
                    ("image", "media", "font") else r.continue_())
@@ -96,6 +104,12 @@ class Browser:
                         self.found[q["Skip"]] = (q["Take"], a["Results"])
             except Exception:
                 pass  # tournaments() notices a missing block
+        if "/ratings/elo_history" in response.url and response.ok:
+            try:
+                user = parse_qs(urlsplit(response.url).query)["userId"][0]
+                self.elo[user] = response.json()["Entries"]
+            except Exception:
+                pass  # history() then has nothing for this player
         if "/arena/objects/" not in response.url:
             return
         if response.status in (401, 403, 429):
@@ -226,14 +240,25 @@ class Browser:
             raise RuntimeError("The ranking did not load")
         return {e["UserId"]: e["Placement"] for x in lists.values() for e in x["Entries"]}
 
-    def recent_games(self, user):
+    def recent_games(self, user, seconds=8, first=lambda: True):
         """The games on a player's profile, whichever space or tournament they were in."""
         games = self.objects["challenge"]
         games.clear()
         self.forget()
         self.open(f"/users/{user}/stats?gameBrand={POLYTOPIA}")
-        self.wait(lambda: len(games) >= PROFILE_GAMES, 8)
+        self.wait(first, 8)
+        self.wait(lambda: len(games) >= PROFILE_GAMES, seconds)
         return {i: g for i, g in games.items() if g["GameBrand"] == POLYTOPIA and g.get("StopTime")}
+
+    def history(self, user):
+        """(rating history, recent games) from a player's profile; the games only the first time."""
+        if user in self.elo:
+            return self.elo[user], {}
+        try:
+            games = self.recent_games(user, 3, lambda: user in self.elo)
+        except SlowPage:
+            games = {}
+        return self.elo.setdefault(user, []), games
 
     def forget(self):
         """Clear what the site has stored in the browser, so that it loads everything again."""
@@ -254,6 +279,7 @@ class Collection:
         self.none = set(self.none_file.read_text().split()) if self.none_file.exists() else set()
         self.settled = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
         self.added, self.problems = 0, []
+        self.elsewhere = {}  # unread games on the profiles of players we looked up
 
     def seen(self, challenge_id):
         return challenge_id in self.known or challenge_id in self.none
@@ -277,6 +303,12 @@ class Collection:
             return None
         space = re.search(r"/s/([^/]+)/games/", address)
         places = sorted(ranks[u] for u in users if u in ranks)
+        elo = []
+        for u in users:
+            history, recent = browser.history(u)
+            elo.append(rating_at(history, challenge["StartTime"]))
+            self.elsewhere.update(recent)
+        elo = sorted(elo) if elo and None not in elo else ["", ""]
         self.known.add(challenge["Id"])
         self.added += gid not in self.games
         self.games[gid] = {
@@ -285,6 +317,7 @@ class Collection:
             "map_size": result.get("MapSize", ""), "teams": result.get("NumberOfTeams", ""),
             "turns": result.get("CurrentTurnNumber", ""),
             "top_players": len(places) if users else "", "best_rank": places[0] if places else "",
+            "elo_high": elo[-1], "elo_low": elo[0],
             "space": space[1] if space else "", "tournament_id": challenge.get("TournamentId") or "",
             "tournament": re.sub(r" - Match \d+.*$", "", challenge.get("Name") or "").strip(),
             "source": f"{SITE}/s/{space[1]}/games/{challenge['Id']}" if space
@@ -363,6 +396,15 @@ def run(browser, data, spaces, since, deadline, log=print):
             log(f"  {(t['StartTime'] or '')[:10]} {t['Name'].strip()}: {len(played)} games, "
                 f"{links} links, {status}")
             c.save()
+    # Then what else the players of all these games have been playing, wherever that was.
+    for i, g in list(c.elsewhere.items()):
+        if time.time() > deadline:
+            break
+        if not c.seen(i) and (g["StartTime"] or "") >= since:
+            if c.add(browser, g, ranks) is False:
+                c.problems.append(f"{g['Name']}: did not load")
+    log(f"{c.added} new games in all")
+    c.save()
     if not listed:
         raise RuntimeError("No tournaments in any space: the site has probably changed")
     return c.added, c.problems

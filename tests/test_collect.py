@@ -39,6 +39,7 @@ class FakeSite:
     """Two tournaments: one finished long ago, one missing a match."""
     def __init__(self, missing=0, link=f"https://share.polytopia.io/g/{GAME}"):
         self.missing, self.link, self.opened = missing, link, []
+        self.ratings, self.others = {}, {}
         self.profiles, self.users, self.turns = {}, {"x"}, "15"
 
     def tournaments(self, space, state, since):
@@ -51,6 +52,9 @@ class FakeSite:
 
     def ranking(self):
         return {"u1": 3, "u2": 8}
+
+    def history(self, user):
+        return self.ratings.get(user, []), self.others.pop(user, {})
 
     def recent_games(self, user):
         return self.profiles.get(user, {G1["Id"]: G1} if self.missing is None else {})
@@ -65,6 +69,7 @@ NO_GAMES = ["Top player 3: no games loaded", "Top player 8: no games loaded"]
 
 
 def go(site, data):
+    data.mkdir(exist_ok=True)
     return c.run(site, data, ["S"], "2026-10-01", float("inf"), log=lambda s: None)
 
 
@@ -182,3 +187,42 @@ def test_a_tournament_that_does_not_open_does_not_end_the_run(tmp_path):
     site.games = slow
     added, problems = go(site, tmp_path)
     assert added == 0 and any("did not open" in p for p in problems)
+
+
+def test_rating_at_is_the_last_one_before_the_game():
+    h = [{"X": "2026-12-09T00:00:00", "Y": 1600.4}, {"X": "2026-12-16T00:00:00", "Y": 1650}]
+    assert c.rating_at(h, "2026-12-10T10:00:00.5") == 1600
+    assert c.rating_at(h, "2026-12-20T10:00:00") == 1650
+    assert c.rating_at(h, "2026-12-01T10:00:00") is None
+    assert c.rating_at([], "2026-12-01T10:00:00") is None
+
+
+def test_ratings_are_saved_only_when_known_for_every_player(tmp_path):
+    long_ago = [{"X": "2026-01-01T00:00:00", "Y": 1700}]
+    site = FakeSite()
+    site.users, site.ratings = {"a", "b"}, {"a": long_ago, "b": [{**long_ago[0], "Y": 1550}]}
+    go(site, tmp_path / "1")
+    row = c.read(tmp_path / "1/games.csv", "game_id")[GAME]
+    assert (row["elo_high"], row["elo_low"]) == ("1700", "1550")
+    del site.ratings["b"]
+    go(site, tmp_path / "2")
+    row = c.read(tmp_path / "2/games.csv", "game_id")[GAME]
+    assert (row["elo_high"], row["elo_low"]) == ("", "")
+
+
+def test_other_recent_games_of_the_players_are_read_too(tmp_path):
+    other = "g2".rjust(36, "0")
+    site = FakeSite()
+    site.others = {"x": {other: {**G1, "Id": other}, "old": {**G1, "Id": "old", "StartTime": "2020"}}}
+    go(site, tmp_path)
+    assert site.opened == ["t1", G1["Id"], other]
+
+
+def test_browser_reads_the_rating_history():
+    class Page:
+        route = on = lambda *a: None
+    b = c.Browser(Page(), 0)
+    r = Response("cm:x:y", {"Name": "ELO", "Entries": [{"X": "2026-12-02T00:00:00", "Y": 1996}]})
+    r.url = "https://x/api/Insight/ratings/elo_history?userId=u1&gameBrand=87"
+    b._keep(r)
+    assert b.history("u1") == ([{"X": "2026-12-02T00:00:00", "Y": 1996}], {})
