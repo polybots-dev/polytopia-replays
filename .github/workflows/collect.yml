@@ -1,0 +1,48 @@
+name: Collect replay links
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"  # Mondays, 05:23 UTC
+  workflow_dispatch:
+    inputs:
+      days:
+        description: How many days to look back
+        default: "45"
+      minutes:
+        description: Stop starting new tournaments after this many minutes
+        default: "150"
+
+permissions:
+  contents: write
+
+concurrency: collect
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests
+      - run: playwright install --with-deps --only-shell chromium
+      - name: Collect
+        env:
+          DAYS: ${{ inputs.days || '45' }}
+          MINUTES: ${{ inputs.minutes || '150' }}
+        run: |
+          set -o pipefail
+          python collect.py --days "$DAYS" --minutes "$MINUTES" | tee run.log
+          grep -E '^[0-9]+ new games|^INCOMPLETE' run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Save what was collected
+        if: always()
+        run: |
+          git add data
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Replay links up to $(date -u +%F)"
+          git push

@@ -1,0 +1,83 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+import collect as c
+import pytest
+
+GAME = "ee699aa2-be7d-4873-ddb2-08df382837b1"
+
+
+def test_created_at_from_id():
+    # Challengermode shows this game starting at 15:00:11 UTC that day.
+    assert c.created_at(GAME) == "2026-11-01T14:55:49Z"
+
+
+def test_link_id():
+    assert c.link_id(f"https://share.polytopia.io/g/{GAME.upper()}") == GAME
+    for bad in (None, "", "https://share.polytopia.io/g/x", f"https://example.com/g/{GAME}"):
+        assert not c.link_id(bad)
+
+
+def test_missing_matches():
+    m = lambda n, *games: {"BracketId": "b", "Ordinal": n, "Challenge2Ids": list(games)}
+    assert c.missing_matches([m(1), m(2, "x")], ["x"]) == 0
+    assert c.missing_matches([m(1), m(3, "x")], ["x"]) == 1   # match 2 never seen
+    assert c.missing_matches([m(1, "x", "y")], ["x"]) == 1    # second game never loaded
+
+
+class FakeSite:
+    """Two tournaments: one finished long ago, one missing a match."""
+    def __init__(self, missing=0, link=f"https://share.polytopia.io/g/{GAME}"):
+        self.missing, self.link, self.opened = missing, link, []
+
+    def tournaments(self, space, state, since):
+        return {} if state == "ongoing" else {"t1": {
+            "Id": "t1", "Name": " Cup ", "State": 7, "StartTime": "2026-11-01T15:00:06.5",
+            "EndTime": "2026-11-01T15:57:05.8"}}
+
+    def games(self, space, t):
+        self.opened.append(t["Id"])
+        return {"g1": {}}, self.missing
+
+    def results(self, space, cid):
+        self.opened.append(cid)
+        return {"ReplayLink": self.link, "GameMode": "Might", "MapSize": "11",
+                "NumberOfTeams": "2", "CurrentTurnNumber": "15"}
+
+
+def go(site, data):
+    return c.run(site, data, ["S"], "2026-10-01", float("inf"), log=lambda s: None)
+
+
+def test_run_saves_and_does_not_repeat(tmp_path):
+    site = FakeSite()
+    assert go(site, tmp_path) == (1, [])
+    first = (tmp_path / "games.csv").read_text()
+    row = c.read(tmp_path / "games.csv", "game_id")[GAME]
+    assert row["mode"] == "Might" and row["tournament"] == "Cup"
+    assert go(site, tmp_path) == (0, [])
+    assert site.opened == ["t1", "g1"]  # a complete tournament is not opened again
+    assert (tmp_path / "games.csv").read_text() == first
+
+
+def test_partial_tournament_is_read_again(tmp_path):
+    site = FakeSite(missing=2)
+    added, problems = go(site, tmp_path)
+    assert added == 1 and len(problems) == 1
+    site.missing = 0
+    assert go(site, tmp_path) == (0, [])
+    assert site.opened == ["t1", "g1", "t1"]  # the known game is not opened again
+    assert c.read(tmp_path / "tournaments.csv", "tournament_id")["t1"]["status"] == "complete"
+
+
+def test_game_without_link_is_not_listed(tmp_path):
+    assert go(FakeSite(link=""), tmp_path) == (0, [])
+    assert c.read(tmp_path / "games.csv", "game_id") == {}
+
+
+def test_no_tournaments_anywhere_is_an_error(tmp_path):
+    site = FakeSite()
+    site.tournaments = lambda *a: {}
+    with pytest.raises(RuntimeError):
+        go(site, tmp_path)
