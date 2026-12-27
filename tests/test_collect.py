@@ -1,5 +1,6 @@
 import base64
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -30,10 +31,15 @@ def test_missing_matches():
     assert c.missing_matches([m(1, 1, "old", "x")], seen) == 0      # an expired lobby
 
 
+G1 = {"Id": "g1".rjust(36, "0"), "Name": "Cup - Match 4 Game 2", "TournamentId": "t1",
+      "StartTime": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")}
+
+
 class FakeSite:
     """Two tournaments: one finished long ago, one missing a match."""
     def __init__(self, missing=0, link=f"https://share.polytopia.io/g/{GAME}"):
         self.missing, self.link, self.opened = missing, link, []
+        self.profiles, self.users = {}, {"x"}
 
     def tournaments(self, space, state, since):
         return {} if state == "ongoing" else {"t1": {}}
@@ -41,12 +47,21 @@ class FakeSite:
     def games(self, space, key):
         self.opened.append(key)
         return {"Id": key, "Name": " Cup ", "State": 7, "StartTime": "2026-11-01T15:00:06.5",
-                "EndTime": "2026-11-01T15:57:05.8"}, {"g1": {}}, self.missing
+                "EndTime": "2026-11-01T15:57:05.8"}, {G1["Id"]: G1}, self.missing
 
-    def results(self, space, cid):
+    def ranking(self):
+        return {"u1": 3, "u2": 8}
+
+    def recent_games(self, user):
+        return self.profiles.get(user, {G1["Id"]: G1} if self.missing is None else {})
+
+    def results(self, cid):
         self.opened.append(cid)
         return {"ReplayLink": self.link, "GameMode": "Might", "MapSize": "11",
-                "NumberOfTeams": "2", "CurrentTurnNumber": "15"}
+                "NumberOfTeams": "2", "CurrentTurnNumber": "15"}, self.users, f"{c.SITE}/s/S/games/{cid}"
+
+
+NO_GAMES = ["Top player 3: no games loaded", "Top player 8: no games loaded"]
 
 
 def go(site, data):
@@ -55,27 +70,27 @@ def go(site, data):
 
 def test_run_saves_and_does_not_repeat(tmp_path):
     site = FakeSite()
-    assert go(site, tmp_path) == (1, [])
+    assert go(site, tmp_path) == (1, NO_GAMES)
     first = (tmp_path / "games.csv").read_text()
     row = c.read(tmp_path / "games.csv", "game_id")[GAME]
     assert row["mode"] == "Might" and row["tournament"] == "Cup"
-    assert go(site, tmp_path) == (0, [])
-    assert site.opened == ["t1", "g1"]  # a complete tournament is not opened again
+    assert go(site, tmp_path) == (0, NO_GAMES)
+    assert site.opened == ["t1", G1["Id"]]  # a complete tournament is not opened again
     assert (tmp_path / "games.csv").read_text() == first
 
 
 def test_partial_tournament_is_read_again(tmp_path):
     site = FakeSite(missing=2)
     added, problems = go(site, tmp_path)
-    assert added == 1 and len(problems) == 1
+    assert added == 1 and len(problems) == 3
     site.missing = 0
-    assert go(site, tmp_path) == (0, [])
-    assert site.opened == ["t1", "g1", "t1"]  # the known game is not opened again
+    assert go(site, tmp_path) == (0, NO_GAMES)
+    assert site.opened == ["t1", G1["Id"], "t1"]  # the known game is not opened again
     assert c.read(tmp_path / "tournaments.csv", "tournament_id")["t1"]["status"] == "complete"
 
 
 def test_game_without_link_is_not_listed(tmp_path):
-    assert go(FakeSite(link=""), tmp_path) == (0, [])
+    assert go(FakeSite(link=""), tmp_path) == (0, NO_GAMES)
     assert c.read(tmp_path / "games.csv", "game_id") == {}
 
 
@@ -110,3 +125,23 @@ def test_browser_keeps_objects_by_kind_and_notices_refusal():
     b._keep(refused)
     with pytest.raises(c.Refused):
         b.wait(lambda: True, 1)
+
+
+def test_top_players_games_are_read_first_and_marked(tmp_path):
+    site = FakeSite()
+    site.users = {"u1", "u2", "x"}
+    site.profiles = {"u1": {G1["Id"]: G1}, "u2": {G1["Id"]: G1}}
+    assert go(site, tmp_path) == (1, [])
+    row = c.read(tmp_path / "games.csv", "game_id")[GAME]
+    assert (row["top_players"], row["best_rank"]) == ("2", "3")
+    assert (row["space"], row["tournament"], row["tournament_id"]) == ("S", "Cup", "t1")
+    assert site.opened == [G1["Id"], "t1"]  # once, though two profiles and a tournament have it
+
+
+def test_a_full_profile_of_unknown_games_is_reported(tmp_path):
+    site = FakeSite()
+    site.profiles = {"u1": {G1["Id"]: G1}, "u2": {G1["Id"]: G1}}
+    go(site, tmp_path)
+    new = {str(n).rjust(36, "0"): {**G1, "Id": str(n).rjust(36, "0")} for n in range(25)}
+    site.profiles["u2"] = new
+    assert "may have played more" in go(site, tmp_path)[1][0]

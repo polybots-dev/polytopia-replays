@@ -1,8 +1,14 @@
 # Polytopia replay links
 
 Links to replays of tournament games of The Battle of Polytopia played on
-[Challengermode](https://www.challengermode.com), updated every Monday. Useful for training bots and
-studying games.
+[Challengermode](https://www.challengermode.com), updated every Monday and Thursday. Useful for
+training bots and studying games.
+
+Each update reads the recent games of Challengermode's top 100 Polytopia players, then every
+tournament of the most active spaces and of any space those players have been playing in.
+
+**Replays expire after about six months.** The game then no longer opens them, so save the ones you
+need.
 
 - `data/games.csv`: one row per game.
 - `data/tournaments.csv`: the tournaments read since November 2026, and how completely.
@@ -14,14 +20,12 @@ studying games.
 | `game_id`, `url` | The replay. The link opens it in the game. |
 | `created_at` | When the game was made (UTC). It is read from the game ID. |
 | `mode`, `map_size`, `teams`, `turns` | As Challengermode reports them. `map_size` is the side length: 11 is Tiny. |
+| `top_players`, `best_rank` | How many of the game's players were in Challengermode's top 100 when the game was added here, and the best place among them. For the strongest play, take `top_players` = 2. |
 | `space`, `tournament_id`, `tournament` | Who ran it, and in which tournament. |
 | `source` | The Challengermode page with the link. |
 
-Games from before 2 November 2026 come from an earlier collection and have only the ID, link, date,
-space and source.
-
-**Old replays may not open.** In early November 2026, most games from after 7 May 2026 opened and
-almost none from before it did. Save the replays you need.
+Most games from before 2 November 2026 come from an earlier collection and have only the ID, link,
+date, space and source.
 
 There are no player names here. Games without a replay link, such as no-shows, are left out.
 

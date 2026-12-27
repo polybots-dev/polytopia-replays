@@ -12,11 +12,14 @@ SITE = "https://www.challengermode.com"
 SPACES = ["PolyChampions", "TLC", "Duelists", "Polytopia", "dasapiiandragons", "RoninPolychampions"]
 POLYTOPIA = 87  # Challengermode's GameBrand
 FINISHED = 7    # tournament State
-GAME_FIELDS = ["game_id", "url", "created_at", "mode", "map_size", "teams", "turns", "space",
-               "tournament_id", "tournament", "source"]
+GAME_FIELDS = ["game_id", "url", "created_at", "mode", "map_size", "teams", "turns",
+               "top_players", "best_rank", "space", "tournament_id", "tournament", "source"]
 TOURNAMENT_FIELDS = ["tournament_id", "space", "tournament", "started_at", "ended_at", "games",
                      "links", "status"]
-KINDS = ("tournament_match2", "tournament_challenge2", "challenge", "default_game_results")
+KINDS = ("tournament_match2", "tournament_challenge2", "challenge", "default_game",
+         "default_game_results", "default_competitor", "ranking_list")
+KEPT_DAYS = 180  # the game deletes replays after about six months
+PROFILE_GAMES = 25  # a profile shows this many recent games
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 
 
@@ -182,75 +185,149 @@ class Browser:
                    + len(set(brackets) - {m["BracketId"] for m in matches()}))
         return t, {i: games[i] for i in ids if i in games and games[i].get("StopTime")}, missing
 
-    def results(self, space, challenge_id):
-        """The game's result fields, or None when the page did not load them."""
-        self.open(f"/s/{space}/games/{challenge_id}")
-        loaded = self.objects["default_game_results"]
+    def results(self, challenge_id):
+        """(result fields, players' user IDs, the page's address), or None if it did not load."""
+        self.open(f"/games/{challenge_id}")
+        loaded, players = self.objects["default_game_results"], self.objects["default_competitor"]
         if not self.wait(lambda: challenge_id in loaded, 15):
             return None
-        return {r["FieldName"]: r["DataJson"] for r in loaded[challenge_id].get("Results") or []}
+        ids = lambda: self.objects["default_game"].get(challenge_id, {}).get("CompetitorIds") or []
+        self.wait(lambda: ids() and all(i in players for i in ids()), 5)
+        users = {players[i]["UserId"] for i in ids() if i in players}
+        fields = {r["FieldName"]: r["DataJson"] for r in loaded[challenge_id].get("Results") or []}
+        return fields, users, self.page.url
+
+    def ranking(self):
+        """User ID to place, for the site's top 100 Polytopia players."""
+        self.open("/polytopia/ranking")
+        lists = self.objects["ranking_list"]
+        if not self.wait(lambda: lists, 20):
+            raise RuntimeError("The ranking did not load")
+        return {e["UserId"]: e["Placement"] for x in lists.values() for e in x["Entries"]}
+
+    def recent_games(self, user):
+        """The games on a player's profile, whichever space or tournament they were in."""
+        games = self.objects["challenge"]
+        games.clear()
+        self.forget()
+        self.open(f"/users/{user}/stats?gameBrand={POLYTOPIA}")
+        self.wait(lambda: len(games) >= PROFILE_GAMES, 8)
+        return {i: g for i, g in games.items() if g["GameBrand"] == POLYTOPIA and g.get("StopTime")}
+
+    def forget(self):
+        """Clear what the site has stored in the browser, so that it loads everything again."""
+        self.page.context.new_cdp_session(self.page).send("Storage.clearDataForOrigin", {
+            "origin": SITE, "storageTypes": "indexeddb,local_storage,cache_storage,service_workers"})
+
+
+class Collection:
+    """The two tables on disk."""
+
+    def __init__(self, data):
+        self.data = data
+        self.games = read(data / "games.csv", "game_id")
+        self.tournaments = read(data / "tournaments.csv", "tournament_id")
+        self.known = {r["source"][-36:] for r in self.games.values()}  # Challengermode's game IDs
+        self.added, self.problems = 0, []
+
+    def save(self):
+        write(self.data / "games.csv", self.games, GAME_FIELDS, ("created_at", "game_id"))
+        write(self.data / "tournaments.csv", self.tournaments, TOURNAMENT_FIELDS,
+              ("started_at", "tournament_id"))
+
+    def add(self, browser, challenge, ranks):
+        """Read one game. False when its page did not load, None when it has no replay."""
+        read_page = browser.results(challenge["Id"])
+        if read_page is None:
+            return False
+        result, users, address = read_page
+        gid = link_id(result.get("ReplayLink"))
+        if not gid:
+            return None
+        space = re.search(r"/s/([^/]+)/games/", address)
+        places = sorted(ranks[u] for u in users if u in ranks)
+        self.known.add(challenge["Id"])
+        self.added += gid not in self.games
+        self.games[gid] = {
+            "game_id": gid, "url": f"https://share.polytopia.io/g/{gid}",
+            "created_at": created_at(gid), "mode": result.get("GameMode", ""),
+            "map_size": result.get("MapSize", ""), "teams": result.get("NumberOfTeams", ""),
+            "turns": result.get("CurrentTurnNumber", ""),
+            "top_players": len(places) if users else "", "best_rank": places[0] if places else "",
+            "space": space[1] if space else "", "tournament_id": challenge.get("TournamentId") or "",
+            "tournament": re.sub(r" - Match \d+.*$", "", challenge.get("Name") or "").strip(),
+            "source": f"{SITE}/s/{space[1]}/games/{challenge['Id']}" if space
+                      else f"{SITE}/games/{challenge['Id']}"}
+        return True
+
+
+def top_players(browser, c, ranks, deadline, log):
+    oldest = (datetime.now(timezone.utc) - timedelta(days=KEPT_DAYS)).strftime("%Y-%m-%d")
+    before, start, unread = set(c.known), c.added, 0
+    no_replay = set()
+    for user, place in sorted(ranks.items(), key=lambda x: x[1]):
+        if time.time() > deadline:
+            log("Time limit reached; the next run continues from here.")
+            break
+        games = browser.recent_games(user)
+        if not games:
+            c.problems.append(f"Top player {place}: no games loaded")
+        if before and len(games) >= PROFILE_GAMES and not before & set(games):
+            c.problems.append(f"Top player {place}: may have played more games than the profile shows")
+        for i, g in games.items():
+            if i in c.known or i in no_replay or (g["StartTime"] or "") < oldest:
+                continue
+            got = c.add(browser, g, ranks)
+            unread += got is False
+            if got is None:
+                no_replay.add(i)
+        c.save()
+        if place % 10 == 0:
+            log(f"Top {place} players read, {c.added - start} new games")
+    if unread:
+        c.problems.append(f"Top players: {unread} games did not load")
 
 
 def run(browser, data, spaces, since, deadline, log=print):
-    games = read(data / "games.csv", "game_id")
-    tournaments = read(data / "tournaments.csv", "tournament_id")
-    sources = {r["source"] for r in games.values()}
+    c = Collection(data)
     settled = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
-    added, problems, listed = 0, [], 0
-
-    def save():
-        write(data / "games.csv", games, GAME_FIELDS, ("created_at", "game_id"))
-        write(data / "tournaments.csv", tournaments, TOURNAMENT_FIELDS, ("started_at", "tournament_id"))
-
+    ranks = browser.ranking()
+    top_players(browser, c, ranks, deadline, log)
+    # Also read the spaces where the top players have been playing.
+    spaces = list(dict.fromkeys(spaces + sorted(
+        {g["space"] for g in c.games.values() if g["space"] and g["created_at"] >= since})))
+    listed = 0
     for space in spaces:
         todo = {}
         for state in ("past", "ongoing"):
             todo.update(browser.tournaments(space, state, since))
         listed += len(todo)
-        new = [i for i in todo if tournaments.get(i, {}).get("status") != "complete"]
+        new = [i for i in todo if c.tournaments.get(i, {}).get("status") != "complete"]
         log(f"{space}: {len(todo)} tournaments since {since}, {len(new)} to read")
         for key in new:
             if time.time() > deadline:
                 log("Time limit reached; the next run continues from here.")
-                return added, problems
+                return c.added, c.problems
             t, played, missing = browser.games(space, key)
-            links = 0
-            for cid in played:
-                source = f"{SITE}/s/{space}/games/{cid}"
-                if source in sources:
-                    links += 1
-                    continue
-                result = browser.results(space, cid)
-                if result is None:
-                    missing += 1
-                    continue
-                gid = link_id(result.get("ReplayLink"))
-                if not gid:
-                    continue
-                links += 1
-                sources.add(source)
-                added += gid not in games
-                games[gid] = {
-                    "game_id": gid, "url": f"https://share.polytopia.io/g/{gid}",
-                    "created_at": created_at(gid), "mode": result.get("GameMode", ""),
-                    "map_size": result.get("MapSize", ""), "teams": result.get("NumberOfTeams", ""),
-                    "turns": result.get("CurrentTurnNumber", ""), "space": space,
-                    "tournament_id": t["Id"], "tournament": t["Name"].strip(), "source": source}
+            for i, g in played.items():
+                if i not in c.known:
+                    missing += c.add(browser, g, ranks) is False
+            links = sum(i in c.known for i in played)
             ended = (t.get("EndTime") or "")[:19]
             over = t["State"] == FINISHED and ended and ended < settled
             status = "partial" if missing else "complete" if over else "recent"
             if missing:
-                problems.append(f"{t['Name']}: {missing} matches or games not read")
-            tournaments[t["Id"]] = {
+                c.problems.append(f"{t['Name']}: {missing} matches or games not read")
+            c.tournaments[t["Id"]] = {
                 "tournament_id": t["Id"], "space": space, "tournament": t["Name"].strip(),
                 "started_at": (t["StartTime"] or "")[:19], "ended_at": ended, "games": len(played),
                 "links": links, "status": status}
             log(f"  {(t['StartTime'] or '')[:10]} {t['Name'].strip()}: {len(played)} games, "
                 f"{links} links, {status}")
-            save()
+            c.save()
     if not listed:
         raise RuntimeError("No tournaments in any space: the site has probably changed")
-    return added, problems
+    return c.added, c.problems
 
 
 def main():
