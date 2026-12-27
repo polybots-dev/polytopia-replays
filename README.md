@@ -11,6 +11,7 @@ tournament of the most active spaces and of any space those players have been pl
 need.
 
 - `data/games.csv`: one row per game.
+- `data/expired.csv`: older links, from November 2022 to June 2026, that no longer open.
 - `data/no-replay.txt`: Challengermode games without a replay, kept so they are not read again.
 - `data/tournaments.csv`: the tournaments read since November 2026, and how completely.
 
