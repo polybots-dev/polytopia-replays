@@ -16,6 +16,7 @@ GAME_FIELDS = ["game_id", "url", "created_at", "mode", "map_size", "teams", "tur
                "tournament_id", "tournament", "source"]
 TOURNAMENT_FIELDS = ["tournament_id", "space", "tournament", "started_at", "ended_at", "games",
                      "links", "status"]
+KINDS = ("tournament", "tournament_match2", "tournament_challenge2", "challenge", "default_game_results")
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 OLD_IN_A_ROW = 15  # listings are newest first, with a few out of place
 
@@ -64,31 +65,35 @@ def missing_matches(matches, challenge_ids):
 
 
 class Browser:
+    """Keeps every object of the KINDS above by ID for the whole run: the site caches what it has
+    loaded, so a later page showing the same object does not load it again."""
+
     def __init__(self, page, delay):
-        self.page, self.delay, self.seen = page, delay, {}
+        self.page, self.delay = page, delay
+        self.objects, self.searched, self.refused = {k: {} for k in KINDS}, False, None
         page.route("**/*", lambda r: r.abort() if r.request.resource_type in
                    ("image", "media", "font") else r.continue_())
         page.on("response", self._keep)
 
     def _keep(self, response):
+        if "/SearchAggregation/" in response.url and response.ok:
+            self.searched = True
         if "/arena/objects/" not in response.url:
             return
         if response.status in (401, 403, 429):
-            self.seen["refused"] = response.status
+            self.refused = response.status
             return
         try:
             urn = base64.b64decode(response.url.rsplit("/", 1)[1] + "==").decode()
-            self.seen[urn] = response.json()
+            _, kind, key = urn.split(":")
+            if kind in self.objects:
+                self.objects[kind][key] = response.json()
         except Exception:
             pass  # an aborted or empty response; completeness is checked by the callers
 
-    def kind(self, name):
-        prefix = f"cm:{name}:"
-        return {k[len(prefix):]: v for k, v in list(self.seen.items()) if k.startswith(prefix)}
-
     def open(self, path):
         time.sleep(self.delay)
-        self.seen.clear()
+        self.searched = False
         r = self.page.goto(SITE + path, wait_until="domcontentloaded", timeout=45000)
         if r is None or r.status in (401, 403, 429):
             raise Refused(f"{r and r.status} on {path}")
@@ -96,8 +101,8 @@ class Browser:
     def wait(self, done, seconds):
         end = time.time() + seconds
         while time.time() < end:
-            if "refused" in self.seen:
-                raise Refused(f"{self.seen['refused']} on a data request")
+            if self.refused:
+                raise Refused(f"{self.refused} on a data request")
             if done():
                 return True
             self.page.wait_for_timeout(200)
@@ -111,24 +116,23 @@ class Browser:
     def tournaments(self, space, state, since):
         """Finished or running Polytopia tournaments of a space that started after `since`."""
         self.open(f"/s/{space}/tournaments?filter=%7B%22state%22%3A%22{state}%22%7D")
-        found, still = {}, 0
+        found, still, loaded = {}, 0, self.objects["tournament"]
         ids = lambda: list(dict.fromkeys(re.findall(rf"/tournaments/({UUID})", " ".join(
             self.page.eval_on_selector_all("a[href*='/tournaments/']",
                                            "e => e.map(x => x.getAttribute('href'))")))))
-        empty = lambda: "No tournaments" in self.page.inner_text("body")
-        self.wait(lambda: ids() or empty(), 12)
-        if not ids():
-            if empty():
+        # The page also says "No tournaments" for a moment before its search has answered.
+        self.wait(lambda: ids() or self.searched, 20)
+        if not ids() and not self.wait(ids, 2):
+            if self.searched and "No tournaments" in self.page.inner_text("body"):
                 return {}
             raise RuntimeError(f"{space}: the {state} tournament list did not load")
         while still < 5:
             before = len(found)
             shown = ids()
-            self.wait(lambda: all(i in self.kind("tournament") for i in shown), 6)
-            loaded = self.kind("tournament")
+            if not self.wait(lambda: all(i in loaded for i in shown), 20):
+                raise RuntimeError(f"{space}: a tournament in the {state} list did not load")
             for i in shown:
-                if i in loaded:
-                    found.setdefault(i, loaded[i])
+                found.setdefault(i, loaded[i])
             still = still + 1 if len(found) == before else 0
             last = list(found.values())[-OLD_IN_A_ROW:]
             if len(last) == OLD_IN_A_ROW and all((t["StartTime"] or "9") < since for t in last):
@@ -139,36 +143,39 @@ class Browser:
 
     def games(self, space, tournament):
         """(played games, how many we could not see) for every stage of a tournament."""
-        played, missing = {}, 0
-        for stage in range(1, len(tournament.get("Bracket2Ids") or [1]) + 1):
+        brackets = tournament["Bracket2Ids"]
+        slots, games = self.objects["tournament_challenge2"], self.objects["challenge"]
+        matches = lambda: [m for m in self.objects["tournament_match2"].values()
+                           if m["BracketId"] in brackets]
+        for stage in range(1, len(brackets) + 1):
             self.open(f"/s/{space}/tournaments/{tournament['Id']}/matches/{stage}")
-            if not self.wait(lambda: self.kind("tournament_match2"), 15):
-                missing += 1
+            rows = lambda: self.page.query_selector("div[data-index]")
+            gone = lambda: "stage does not exist" in self.page.inner_text("body")
+            self.wait(lambda: rows() or gone(), 15)
+            if not rows():
+                if gone():
+                    break
                 continue
             still, before = 0, -1
             while still < 3:
-                left = lambda: missing_matches(self.kind("tournament_match2").values(),
-                                               self.kind("tournament_challenge2"))
-                self.wait(lambda: not left(), 2)
-                now = len(self.kind("tournament_match2"))
-                still = still + 1 if now == before else 0
-                before = now
+                self.wait(lambda: not missing_matches(matches(), slots), 2)
+                still = still + 1 if len(matches()) == before else 0
+                before = len(matches())
                 self.scroll()
-            slots = [c["ChallengeId"] for c in self.kind("tournament_challenge2").values()
-                     if c.get("ChallengeId")]
-            self.wait(lambda: all(i in self.kind("challenge") for i in slots), 5)
-            games = self.kind("challenge")
-            missing += left() + sum(i not in games for i in slots)
-            played.update({i: g for i, g in games.items() if g.get("StopTime")})
-        return played, missing
+        ids = [slots[i]["ChallengeId"] for m in matches() for i in m.get("Challenge2Ids") or []
+               if i in slots and slots[i].get("ChallengeId")]
+        self.wait(lambda: all(i in games for i in ids), 5)
+        missing = (missing_matches(matches(), slots) + sum(i not in games for i in ids)
+                   + len(set(brackets) - {m["BracketId"] for m in matches()}))
+        return {i: games[i] for i in ids if i in games and games[i].get("StopTime")}, missing
 
     def results(self, space, challenge_id):
         """The game's result fields, or None when the page did not load them."""
         self.open(f"/s/{space}/games/{challenge_id}")
-        if not self.wait(lambda: challenge_id in self.kind("default_game_results"), 15):
+        loaded = self.objects["default_game_results"]
+        if not self.wait(lambda: challenge_id in loaded, 15):
             return None
-        rows = self.kind("default_game_results")[challenge_id].get("Results") or []
-        return {r["FieldName"]: r["DataJson"] for r in rows}
+        return {r["FieldName"]: r["DataJson"] for r in loaded[challenge_id].get("Results") or []}
 
 
 def run(browser, data, spaces, since, deadline, log=print):

@@ -1,3 +1,4 @@
+import base64
 import sys
 from pathlib import Path
 
@@ -81,3 +82,29 @@ def test_no_tournaments_anywhere_is_an_error(tmp_path):
     site.tournaments = lambda *a: {}
     with pytest.raises(RuntimeError):
         go(site, tmp_path)
+
+
+class Response:
+    ok, status = True, 200
+
+    def __init__(self, urn, body):
+        self.url = "https://x/arena/objects/" + base64.b64encode(urn.encode()).decode().rstrip("=")
+        self.body = body
+
+    def json(self):
+        return self.body
+
+
+def test_browser_keeps_objects_by_kind_and_notices_refusal():
+    class Page:
+        route = on = lambda *a: None
+    b = c.Browser(Page(), 0)
+    b._keep(Response("cm:challenge:g1", {"Id": "g1"}))
+    b._keep(Response("cm:user:u1", {"Name": "someone"}))
+    assert b.objects["challenge"] == {"g1": {"Id": "g1"}}
+    assert "someone" not in str(b.objects)
+    refused = Response("cm:challenge:g2", {})
+    refused.status = 429
+    b._keep(refused)
+    with pytest.raises(c.Refused):
+        b.wait(lambda: True, 1)
